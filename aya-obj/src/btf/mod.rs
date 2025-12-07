@@ -5,6 +5,7 @@ mod btf;
 mod info;
 mod relocation;
 mod types;
+mod externs;
 
 pub use btf::*;
 pub use info::*;

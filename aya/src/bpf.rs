@@ -571,6 +571,10 @@ impl<'a> EbpfLoader<'a> {
             .map(|(section_index, _)| *section_index)
             .collect();
 
+        if let Some(kernel_btf) = self.btf.as_mut() {
+            obj.relocate_typed_externs(kernel_btf.to_mut()).map_err(|_| EbpfError::NoBTF)?;
+        }
+
         obj.relocate_maps(
             maps.iter()
                 .map(|(s, data)| (s.as_str(), data.fd().as_fd().as_raw_fd(), data.obj())),

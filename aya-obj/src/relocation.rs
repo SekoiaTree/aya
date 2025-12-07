@@ -23,6 +23,7 @@ type RawFd = std::os::fd::RawFd;
 type RawFd = core::ffi::c_int;
 
 pub(crate) const INS_SIZE: usize = mem::size_of::<bpf_insn>();
+pub(crate) const BPF_PSEUDO_KFUNC_CALL: u32 = 2;
 
 /// The error type returned by [`Object::relocate_maps`] and [`Object::relocate_calls`]
 #[derive(thiserror::Error, Debug)]
@@ -105,6 +106,16 @@ pub(crate) struct Symbol {
     pub(crate) size: u64,
     pub(crate) is_definition: bool,
     pub(crate) kind: SymbolKind,
+}
+
+impl Symbol {
+    /// Returns true if this symbol is an extern (undefined) symbol
+    pub(crate) fn is_extern(&self) -> bool {
+        self.section_index.is_none()
+            && self.name.is_some()
+            && !self.is_definition
+            && self.kind == SymbolKind::Unknown
+    }
 }
 
 impl Object {
@@ -371,11 +382,11 @@ impl<'a> FunctionLinker<'a> {
                 .filter(|(_rel, sym)| {
                     // only consider text relocations, data relocations are
                     // relocated in relocate_maps()
-                    sym.kind == SymbolKind::Text
+                    !sym.is_extern() && (sym.kind == SymbolKind::Text
                         || sym
                             .section_index
                             .map(|section_index| self.text_sections.contains(&section_index))
-                            .unwrap_or(false)
+                            .unwrap_or(false))
                 });
 
             // not a call and not a text relocation, we don't need to do anything
@@ -487,7 +498,7 @@ impl<'a> FunctionLinker<'a> {
     }
 }
 
-fn insn_is_call(ins: &bpf_insn) -> bool {
+pub(crate) fn insn_is_call(ins: &bpf_insn) -> bool {
     let klass = u32::from(ins.code & 0x07);
     let op = u32::from(ins.code & 0xF0);
     let src = u32::from(ins.code & 0x08);

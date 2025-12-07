@@ -12,9 +12,8 @@ use core::{
 };
 
 use bytes::BufMut as _;
-use log::debug;
+use log::{debug, error, info};
 use object::{Endianness, SectionIndex};
-
 use crate::{
     Object,
     btf::{
@@ -264,6 +263,8 @@ pub struct Btf {
     strings: Vec<u8>,
     types: BtfTypes,
     _endianness: Endianness,
+    // TODO: don't store this here
+    pub(crate) extern_map: HashMap<usize, crate::btf::Func>,
 }
 
 fn add_type(header: &mut btf_header, types: &mut BtfTypes, btf_type: BtfType) -> u32 {
@@ -292,6 +293,7 @@ impl Btf {
             strings: vec![0],
             types: BtfTypes::default(),
             _endianness: Endianness::default(),
+            extern_map: HashMap::new()
         }
     }
 
@@ -364,6 +366,7 @@ impl Btf {
             strings,
             types,
             _endianness: endianness,
+            extern_map: HashMap::new()
         })
     }
 
@@ -503,7 +506,8 @@ impl Btf {
     ) -> Result<(), BtfError> {
         let enum64_placeholder_id = OnceCell::new();
         let filler_var_id = OnceCell::new();
-        let mut types = mem::take(&mut self.types);
+        // TODO: don't... don't do this.
+        let mut types = &mut self.types.clone(); //mem::take(&mut self.types);
         for i in 0..types.types.len() {
             let t = &mut types.types[i];
             let kind = t.kind();
@@ -562,113 +566,199 @@ impl Btf {
                     let name = self.string_at(d.name_offset)?;
                     let name = name.into_owned();
 
-                    // Handle any "/" characters in section names.
-                    // Example: "maps/hashmap"
-                    let fixed_name = name.replace('/', ".");
-                    if fixed_name != name {
-                        d.name_offset = self.add_string(&fixed_name);
-                    }
-
-                    // There are some cases when the compiler does indeed populate the size.
-                    if d.size > 0 {
-                        debug!("{kind} {name}: size fixup not required");
-                    } else {
-                        // We need to get the size of the section from the ELF file.
-                        // Fortunately, we cached these when parsing it initially
-                        // and we can this up by name in section_infos.
-                        let size = match section_infos.get(&name) {
-                            Some((_, size)) => size,
-                            None => {
-                                return Err(BtfError::UnknownSectionSize { section_name: name });
-                            }
-                        };
-                        debug!("{kind} {name}: fixup size to {size}");
-                        d.size = *size as u32;
-
-                        // The Vec<btf_var_secinfo> contains BTF_KIND_VAR sections
-                        // that need to have their offsets adjusted. To do this,
-                        // we need to get the offset from the ELF file.
-                        // This was also cached during initial parsing and
-                        // we can query by name in symbol_offsets.
-                        let old_size = d.type_info_size();
-                        let mut entries = mem::take(&mut d.entries);
-                        let mut section_size = d.size;
-                        let name_offset = d.name_offset;
-
-                        // Kernels before 5.12 reject zero-length DATASEC. See
-                        // https://github.com/torvalds/linux/commit/13ca51d5eb358edcb673afccb48c3440b9fda21b.
-                        if entries.is_empty() && !features.btf_datasec_zero {
-                            let filler_var_id = *filler_var_id.get_or_init(|| {
-                                let filler_type_name = self.add_string("__aya_datasec_filler_type");
-                                let filler_type_id = add_type(
-                                    &mut self.header,
-                                    &mut types,
-                                    BtfType::Int(Int::new(
-                                        filler_type_name,
-                                        1,
-                                        IntEncoding::None,
-                                        0,
-                                    )),
-                                );
-
-                                let filler_var_name = self.add_string("__aya_datasec_filler");
-                                add_type(
-                                    &mut self.header,
-                                    &mut types,
-                                    BtfType::Var(Var::new(
-                                        filler_var_name,
-                                        filler_type_id,
-                                        VarLinkage::Static,
-                                    )),
-                                )
-                            });
-                            let filler_len = section_size.max(1);
-                            debug!(
-                                "{kind} {name}: injecting filler entry for zero-length DATASEC (len={filler_len})"
-                            );
-                            entries.push(DataSecEntry {
-                                btf_type: filler_var_id,
-                                offset: 0,
-                                size: filler_len,
-                            });
-                            if section_size == 0 {
-                                section_size = filler_len;
-                            }
-                        }
-
-                        for e in entries.iter_mut() {
-                            if let BtfType::Var(var) = types.type_by_id(e.btf_type)? {
-                                let var_name = self.string_at(var.name_offset)?;
-                                if var.linkage == VarLinkage::Static {
-                                    debug!("{kind} {name}: VAR {var_name}: fixup not required");
-                                    continue;
-                                }
-
-                                let offset = match symbol_offsets.get(var_name.as_ref()) {
-                                    Some(offset) => offset,
-                                    None => {
-                                        return Err(BtfError::SymbolOffsetNotFound {
-                                            symbol_name: var_name.into_owned(),
-                                        });
+                    if name == ".ksyms" {
+                        // fixup a ksyms section, which has its own handling
+                        // TODO: clean up this whole match. Make a function.
+                        if d.entries.iter().any(|e| {
+                            self.types
+                                .type_by_id(e.btf_type)
+                                .is_ok_and(|t| t.kind() == BtfKind::Func)
+                        }) {
+                            info!("detected extern .ksyms function, adding dummy variable");
+                            let int_type = self.types
+                                .types
+                                .iter()
+                                .enumerate()
+                                .find_map(|(idx, tpe)| {
+                                    if let BtfType::Int(Int { size: 4, .. }) = tpe {
+                                        Some(idx as u32)
+                                    } else {
+                                        None
                                     }
+                                })
+                                .unwrap_or_else(|| {
+                                    debug!("No 4-byte integer type found, creating type");
+                                    let name = self.add_string("int");
+                                    self.add_type(BtfType::Int(Int::new(
+                                        name,
+                                        4,
+                                        IntEncoding::Signed,
+                                        0,
+                                    )))
+                                });
+                            debug!("4-byte integer type is {}", int_type);
+
+                            let dummy_var_name = self.add_string("dummy_var");
+                            let dummy_var = self.add_type(BtfType::Var(Var::new(
+                                dummy_var_name,
+                                int_type,
+                                VarLinkage::Global,
+                            )));
+
+                            let mut offset = 0u32;
+                            let size = mem::size_of::<i32>() as u32;
+
+                            for (idx, entry) in d.entries.iter_mut().enumerate() {
+                                let tpe = self.types.types.get(entry.btf_type as usize);
+                                let Some(tpe) = tpe else {
+                                    continue;
                                 };
-                                e.offset = *offset as u32;
-                                debug!("{kind} {name}: VAR {var_name}: fixup offset {offset}");
-                            } else {
-                                return Err(BtfError::InvalidDatasec);
+
+                                let tpe = tpe.clone();
+
+                                match tpe {
+                                    BtfType::Func(f) => {
+                                        let func_proto = f.btf_type as usize;
+                                        
+                                        self.extern_map.insert(idx, f);
+                                        
+                                        if let Some(BtfType::Func(f)) = self.types.types.get_mut(entry.btf_type as usize) {
+                                            f.set_linkage(FuncLinkage::Global);
+                                        } else {
+                                            error!("Type {} goes from not-a-func to a func. Should never happen, please report.", entry.btf_type);
+                                        }
+
+                                        if let Some(BtfType::FuncProto(proto)) = self.types.types.get_mut(func_proto) {
+                                            for p in &mut proto.params {
+                                                if p.btf_type != 0 && p.name_offset == 0 {
+                                                    p.name_offset = dummy_var_name;
+                                                }
+                                            }
+                                        }
+
+                                        entry.btf_type = dummy_var;
+                                    }
+                                    _ => {}
+                                }
+                                entry.offset = offset;
+                                entry.size = size;
+
+                                offset += size;
                             }
+
+                            d.size = offset;
+                            debug!("DATASEC {}: fixup size to {offset}", self.string_at(d.name_offset)?);
                         }
-                        let fixed_section = DataSec::new(name_offset, entries, section_size);
-                        let new_size = fixed_section.type_info_size();
-                        if new_size != old_size {
-                            self.header.type_len =
-                                self.header.type_len - old_size as u32 + new_size as u32;
-                            self.header.str_off = self.header.type_len;
+                    } else {
+
+                        // Handle any "/" characters in section names.
+                        // Example: "maps/hashmap"
+                        let fixed_name = name.replace('/', ".");
+                        if fixed_name != name {
+                            d.name_offset = self.add_string(&fixed_name);
                         }
 
-                        // Must reborrow here because we borrow `types` above.
-                        let t = &mut types.types[i];
-                        *t = BtfType::DataSec(fixed_section);
+                        // There are some cases when the compiler does indeed populate the size.
+                        if d.size > 0 {
+                            debug!("{kind} {name}: size fixup not required");
+                        } else {
+                            // We need to get the size of the section from the ELF file.
+                            // Fortunately, we cached these when parsing it initially
+                            // and we can this up by name in section_infos.
+                            let size = match section_infos.get(&name) {
+                                Some((_, size)) => size,
+                                None => {
+                                    return Err(BtfError::UnknownSectionSize { section_name: name });
+                                }
+                            };
+                            debug!("{kind} {name}: fixup size to {size}");
+                            d.size = *size as u32;
+
+                            // The Vec<btf_var_secinfo> contains BTF_KIND_VAR sections
+                            // that need to have their offsets adjusted. To do this,
+                            // we need to get the offset from the ELF file.
+                            // This was also cached during initial parsing and
+                            // we can query by name in symbol_offsets.
+                            let old_size = d.type_info_size();
+                            let mut entries = mem::take(&mut d.entries);
+                            let mut section_size = d.size;
+                            let name_offset = d.name_offset;
+
+                            // Kernels before 5.12 reject zero-length DATASEC. See
+                            // https://github.com/torvalds/linux/commit/13ca51d5eb358edcb673afccb48c3440b9fda21b.
+                            if entries.is_empty() && !features.btf_datasec_zero {
+                                let filler_var_id = *filler_var_id.get_or_init(|| {
+                                    let filler_type_name = self.add_string("__aya_datasec_filler_type");
+                                    let filler_type_id = add_type(
+                                        &mut self.header,
+                                        &mut types,
+                                        BtfType::Int(Int::new(
+                                            filler_type_name,
+                                            1,
+                                            IntEncoding::None,
+                                            0,
+                                        )),
+                                    );
+
+                                    let filler_var_name = self.add_string("__aya_datasec_filler");
+                                    add_type(
+                                        &mut self.header,
+                                        &mut types,
+                                        BtfType::Var(Var::new(
+                                            filler_var_name,
+                                            filler_type_id,
+                                            VarLinkage::Static,
+                                        )),
+                                    )
+                                });
+                                let filler_len = section_size.max(1);
+                                debug!(
+                                    "{kind} {name}: injecting filler entry for zero-length DATASEC (len={filler_len})"
+                                );
+                                entries.push(DataSecEntry {
+                                    btf_type: filler_var_id,
+                                    offset: 0,
+                                    size: filler_len,
+                                });
+                                if section_size == 0 {
+                                    section_size = filler_len;
+                                }
+                            }
+
+                            for e in entries.iter_mut() {
+                                if let BtfType::Var(var) = types.type_by_id(e.btf_type)? {
+                                    let var_name = self.string_at(var.name_offset)?;
+                                    if var.linkage == VarLinkage::Static {
+                                        debug!("{kind} {name}: VAR {var_name}: fixup not required");
+                                        continue;
+                                    }
+
+                                    let offset = match symbol_offsets.get(var_name.as_ref()) {
+                                        Some(offset) => offset,
+                                        None => {
+                                            return Err(BtfError::SymbolOffsetNotFound {
+                                                symbol_name: var_name.into_owned(),
+                                            });
+                                        }
+                                    };
+                                    e.offset = *offset as u32;
+                                    debug!("{kind} {name}: VAR {var_name}: fixup offset {offset}");
+                                } else {
+                                    return Err(BtfError::InvalidDatasec);
+                                }
+                            }
+                            let fixed_section = DataSec::new(name_offset, entries, section_size);
+                            let new_size = fixed_section.type_info_size();
+                            if new_size != old_size {
+                                self.header.type_len =
+                                    self.header.type_len - old_size as u32 + new_size as u32;
+                                self.header.str_off = self.header.type_len;
+                            }
+
+                            // Must reborrow here because we borrow `types` above.
+                            let t = &mut types.types[i];
+                            *t = BtfType::DataSec(fixed_section);
+                        }
                     }
                 }
                 // Fixup FUNC_PROTO.
@@ -808,8 +898,10 @@ impl Btf {
                 // The type does not need fixing up or sanitization.
                 _ => {}
             }
+            // TODO: also don't do this
+            self.types.types[i] = types.types[i].clone();
         }
-        self.types = types;
+        // self.types = types;
         Ok(())
     }
 }
