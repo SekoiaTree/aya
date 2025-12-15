@@ -18,7 +18,7 @@ use aya_obj::{
 };
 use log::{debug, warn};
 use thiserror::Error;
-
+use aya_obj::btf::ExternRelocationError;
 use crate::{
     maps::{Map, MapData, MapError},
     programs::{
@@ -572,7 +572,7 @@ impl<'a> EbpfLoader<'a> {
             .collect();
 
         if let Some(kernel_btf) = self.btf.as_mut() {
-            obj.relocate_typed_externs(kernel_btf.to_mut()).map_err(|_| EbpfError::NoBTF)?;
+            obj.relocate_typed_externs(kernel_btf.to_mut())?;
         }
 
         obj.relocate_maps(
@@ -1201,6 +1201,10 @@ pub enum EbpfError {
     /// Error performing relocations
     #[error("error relocating function")]
     RelocationError(#[from] EbpfRelocationError),
+
+    /// Error performing relocations
+    #[error("error relocating external symbols")]
+    ExternRelocationError(#[from] ExternRelocationError),
 
     /// Error performing relocations
     #[error("error relocating section")]

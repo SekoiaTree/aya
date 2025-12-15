@@ -506,8 +506,8 @@ impl Btf {
     ) -> Result<(), BtfError> {
         let enum64_placeholder_id = OnceCell::new();
         let filler_var_id = OnceCell::new();
-        // TODO: don't... don't do this.
-        let mut types = &mut self.types.clone(); //mem::take(&mut self.types);
+        // For ownership reasons, it's challenging to avoid a clone here.
+        let mut types = &mut self.types.clone();
         for i in 0..types.types.len() {
             let t = &mut types.types[i];
             let kind = t.kind();
@@ -567,87 +567,12 @@ impl Btf {
                     let name = name.into_owned();
 
                     if name == ".ksyms" {
-                        // fixup a ksyms section, which has its own handling
-                        // TODO: clean up this whole match. Make a function.
                         if d.entries.iter().any(|e| {
                             self.types
                                 .type_by_id(e.btf_type)
                                 .is_ok_and(|t| t.kind() == BtfKind::Func)
                         }) {
-                            info!("detected extern .ksyms function, adding dummy variable");
-                            let int_type = self.types
-                                .types
-                                .iter()
-                                .enumerate()
-                                .find_map(|(idx, tpe)| {
-                                    if let BtfType::Int(Int { size: 4, .. }) = tpe {
-                                        Some(idx as u32)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or_else(|| {
-                                    debug!("No 4-byte integer type found, creating type");
-                                    let name = self.add_string("int");
-                                    self.add_type(BtfType::Int(Int::new(
-                                        name,
-                                        4,
-                                        IntEncoding::Signed,
-                                        0,
-                                    )))
-                                });
-                            debug!("4-byte integer type is {}", int_type);
-
-                            let dummy_var_name = self.add_string("dummy_var");
-                            let dummy_var = self.add_type(BtfType::Var(Var::new(
-                                dummy_var_name,
-                                int_type,
-                                VarLinkage::Global,
-                            )));
-
-                            let mut offset = 0u32;
-                            let size = mem::size_of::<i32>() as u32;
-
-                            for (idx, entry) in d.entries.iter_mut().enumerate() {
-                                let tpe = self.types.types.get(entry.btf_type as usize);
-                                let Some(tpe) = tpe else {
-                                    continue;
-                                };
-
-                                let tpe = tpe.clone();
-
-                                match tpe {
-                                    BtfType::Func(f) => {
-                                        let func_proto = f.btf_type as usize;
-                                        
-                                        self.extern_map.insert(idx, f);
-                                        
-                                        if let Some(BtfType::Func(f)) = self.types.types.get_mut(entry.btf_type as usize) {
-                                            f.set_linkage(FuncLinkage::Global);
-                                        } else {
-                                            error!("Type {} goes from not-a-func to a func. Should never happen, please report.", entry.btf_type);
-                                        }
-
-                                        if let Some(BtfType::FuncProto(proto)) = self.types.types.get_mut(func_proto) {
-                                            for p in &mut proto.params {
-                                                if p.btf_type != 0 && p.name_offset == 0 {
-                                                    p.name_offset = dummy_var_name;
-                                                }
-                                            }
-                                        }
-
-                                        entry.btf_type = dummy_var;
-                                    }
-                                    _ => {}
-                                }
-                                entry.offset = offset;
-                                entry.size = size;
-
-                                offset += size;
-                            }
-
-                            d.size = offset;
-                            debug!("DATASEC {}: fixup size to {offset}", self.string_at(d.name_offset)?);
+                            self.fixup_ksyms_section(d)?;
                         }
                     } else {
 
@@ -902,6 +827,85 @@ impl Btf {
             self.types.types[i] = types.types[i].clone();
         }
         // self.types = types;
+        Ok(())
+    }
+
+    fn fixup_ksyms_section(&mut self, d: &mut DataSec) -> Result<(), BtfError> {
+        // fixup a ksyms section, which has its own handling
+        info!("detected extern .ksyms function, adding dummy variable");
+        let int_type = self.types
+            .types
+            .iter()
+            .enumerate()
+            .find_map(|(idx, tpe)| {
+                if let BtfType::Int(Int { size: 4, .. }) = tpe {
+                    Some(idx as u32)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                debug!("No 4-byte integer type found, creating type");
+                let name = self.add_string("int");
+                self.add_type(BtfType::Int(Int::new(
+                    name,
+                    4,
+                    IntEncoding::Signed,
+                    0,
+                )))
+            });
+        debug!("4-byte integer type is {}", int_type);
+
+        let dummy_var_name = self.add_string("dummy_var");
+        let dummy_var = self.add_type(BtfType::Var(Var::new(
+            dummy_var_name,
+            int_type,
+            VarLinkage::Global,
+        )));
+
+        let mut offset = 0u32;
+        let size = mem::size_of::<i32>() as u32;
+
+        for (idx, entry) in d.entries.iter_mut().enumerate() {
+            let tpe = self.types.types.get(entry.btf_type as usize);
+            let Some(tpe) = tpe else {
+                continue;
+            };
+
+            let tpe = tpe.clone();
+
+            match tpe {
+                BtfType::Func(f) => {
+                    let func_proto = f.btf_type as usize;
+
+                    self.extern_map.insert(idx, f);
+
+                    if let Some(BtfType::Func(f)) = self.types.types.get_mut(entry.btf_type as usize) {
+                        f.set_linkage(FuncLinkage::Global);
+                    } else {
+                        error!("Type {} goes from not-a-func to a func. Should never happen, please report.", entry.btf_type);
+                    }
+
+                    if let Some(BtfType::FuncProto(proto)) = self.types.types.get_mut(func_proto) {
+                        for p in &mut proto.params {
+                            if p.btf_type != 0 && p.name_offset == 0 {
+                                p.name_offset = dummy_var_name;
+                            }
+                        }
+                    }
+
+                    entry.btf_type = dummy_var;
+                }
+                _ => {}
+            }
+            entry.offset = offset;
+            entry.size = size;
+
+            offset += size;
+        }
+
+        d.size = offset;
+        debug!("DATASEC {}: fixup size to {offset}", self.string_at(d.name_offset)?);
         Ok(())
     }
 }

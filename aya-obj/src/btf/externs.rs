@@ -1,18 +1,62 @@
 use alloc::string::{String, ToString as _};
 use hashbrown::HashMap;
-use log::debug;
-use crate::btf::{Btf, BtfKind, BtfType};
+use log::{debug, info};
+use crate::btf::{Btf, BtfError, BtfKind, BtfType};
 use crate::{Function, Object};
 use crate::generated::{bpf_insn, BPF_CALL, BPF_JMP};
-use crate::relocation::{Relocation, RelocationError, Symbol, BPF_PSEUDO_KFUNC_CALL, INS_SIZE};
+use crate::relocation::{Relocation, Symbol, INS_SIZE};
+
+pub(crate) const BPF_PSEUDO_KFUNC_CALL: u32 = 2;
+
+/// The error type returned by [`Object::relocate_typed_externs`].
+#[derive(thiserror::Error, Debug)]
+#[error("error relocating `{symbol}`")]
+pub struct ExternRelocationError {
+    /// The symbol name
+    symbol: String,
+    #[source]
+    /// The original error
+    error: RelocationError,
+}
+
+/// Relocation failures
+#[derive(thiserror::Error, Debug)]
+enum RelocationError {
+    #[error("linked function not found")]
+    LinkNotFound,
+
+    #[error("extern function linked to type {id} (a `{kind}`), not a function")]
+    NotAFunction {
+        id: u32,
+        kind: BtfKind,
+    },
+
+    #[error("invalid BTF")]
+    BtfError(#[from] BtfError),
+
+    #[error("extern function is incompatible with linked function proto {0}")]
+    IncompatiblePrototypes(u32),
+
+    #[error("invalid relocation `{idx}` at offset `{offset}`")]
+    InvalidRelocationOffset {
+        offset: u64,
+        idx: usize,
+    },
+
+    #[error("unknown extern symbol {0}")]
+    UnknownExternSymbol(usize),
+}
 
 impl Object {
     /// Relocates all compatible typed externs,
     /// throws an error when it encounters an incompatible relocation
-    pub fn relocate_typed_externs(&mut self, kernel_btf: &mut Btf) -> Result<(), ()> {
+    pub fn relocate_typed_externs(&mut self, kernel_btf: &mut Btf) -> Result<(), ExternRelocationError> {
         let mut resolutions = HashMap::new();
         {
-            let obj_btf = self.btf.as_ref().ok_or(())?;
+            let Some(obj_btf) = self.btf.as_ref() else {
+                info!("No BTF detected. Skipping extern relocation...");
+                return Ok(());
+            };
             let ksyms = obj_btf.types()
                 .find_map(|tpe| {
                     if let BtfType::DataSec(datasec) = tpe {
@@ -31,7 +75,12 @@ impl Object {
             for idx in 0..ksyms.entries.len() {
                 if let Some(f) = obj_btf.extern_map.get(&idx) {
                     let Ok(name) = obj_btf.string_at(f.name_offset) else { continue; };
-                    let resolved_id = self.resolve_extern_function_internal(name.as_ref(), f.btf_type, kernel_btf)?;
+                    let resolved_id = self
+                        .resolve_extern_function_internal(name.as_ref(), f.btf_type, kernel_btf, obj_btf)
+                        .map_err(|e| ExternRelocationError {
+                            symbol: name.to_string(),
+                            error: e,
+                        })?;
 
                     if let Some(id) = resolved_id {
                         debug!("resolved {} to {}", name, id);
@@ -52,7 +101,10 @@ impl Object {
                         relocations.values(),
                         &resolutions,
                         &self.symbol_table,
-                    ).map_err(|_| ())?;
+                    ).map_err(|e| ExternRelocationError {
+                        symbol: function.name.clone(),
+                        error: e
+                    })?;
                 }
             }
         }
@@ -65,7 +117,8 @@ impl Object {
         name: &str,
         prototype: u32,
         kernel_btf: &Btf,
-    ) -> Result<Option<u32>, ()> {
+        obj_btf: &Btf,
+    ) -> Result<Option<u32>, RelocationError> {
         let kernel_func_id = match kernel_btf.id_by_type_name_kind(name, BtfKind::Func) {
             Ok(id) => id,
             Err(_) => {
@@ -73,33 +126,29 @@ impl Object {
                     return Ok(None);
                 }*/
 
-                return Err(/*KsymsError::FunctionNotFound {
-                    name: lookup_name.to_string(),
-                }*/());
+                return Err(RelocationError::LinkNotFound);
             }
         };
 
-        let kernel_func_type = kernel_btf.type_by_id(kernel_func_id).map_err(|_| ())?;
+        let kernel_func_type = kernel_btf.type_by_id(kernel_func_id)?;
         let kernel_proto_id = match kernel_func_type {
             BtfType::Func(func) => func.btf_type,
             _ => {
-                return Err(/*KsymsError::BtfError(BtfError::UnexpectedBtfType {
-                    type_id: kernel_func_id,
-                })*/());
+                return Err(RelocationError::NotAFunction {
+                    id: kernel_func_id,
+                    kind: kernel_func_type.kind(),
+                });
             }
         };
 
-        let obj_btf = self.btf.as_ref().ok_or(/*KsymsError::NoBtf*/())?;
         let compatible =
-            crate::btf::types_are_compatible(obj_btf, prototype, kernel_btf, kernel_proto_id).map_err(|_| ())?;
+            crate::btf::types_are_compatible(obj_btf, prototype, kernel_btf, kernel_proto_id)?;
 
         if !compatible {
             /*if extern_desc.is_weak {
                 return Ok(None);
             }*/
-            return Err(/*KsymsError::IncompatibleFunctionSignature {
-                name: lookup_name.to_string(),
-            }*/());
+            return Err(RelocationError::IncompatiblePrototypes(prototype));
         }
 
         Ok(Some(kernel_func_id))
@@ -127,16 +176,14 @@ fn relocate_externs<'a, I: Iterator<Item = &'a Relocation>>(
         if ins_offset % INS_SIZE != 0 {
             return Err(RelocationError::InvalidRelocationOffset {
                 offset: rel.offset,
-                relocation_number: rel_n,
+                idx: rel_n,
             });
         }
         let ins_index = ins_offset / INS_SIZE;
 
         let sym = symbol_table
             .get(&rel.symbol_index)
-            .ok_or(RelocationError::UnknownSymbol {
-                index: rel.symbol_index,
-            })?;
+            .ok_or(RelocationError::UnknownExternSymbol(rel.symbol_index))?;
 
         // Only process extern symbols
         if !sym.is_extern() {
@@ -159,7 +206,7 @@ fn relocate_externs<'a, I: Iterator<Item = &'a Relocation>>(
                 poison_kfunc_call(ins, rel.symbol_index);
             }
         } else {
-            return Err(RelocationError::UnknownSymbol { index: sym.index })
+            return Err(RelocationError::UnknownExternSymbol(sym.index))
         }
     }
 
